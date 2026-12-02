@@ -2,7 +2,7 @@
 const express = require("express");
 const http = require("http");
 const WebSocket = require("ws");
-const QRCode = require("qrcode");
+const compression = require("compression");
 const path = require("path");
 const fs = require("fs");
 
@@ -15,23 +15,33 @@ const PORT = process.env.PORT || 3000;
 const rooms = new Map();
 const distPath = path.join(__dirname, "dist");
 
-function getBaseUrl(req) {
-    if (process.env.FRONTEND_URL) {
-        return process.env.FRONTEND_URL.replace(/\/$/, "");
-    }
-    // Headers are client-controlled: only accept http/https and a plain host[:port].
-    const forwarded = String(req.headers["x-forwarded-proto"] || "").split(",")[0].trim();
-    const protocol = forwarded === "https" || forwarded === "http" ? forwarded : req.protocol;
-    const rawHost = req.get("host") || "";
-    const host = /^[A-Za-z0-9.-]+(:\d+)?$/.test(rawHost) ? rawHost : `localhost:${PORT}`;
-    return `${protocol}://${host}`;
-}
-
 app.disable("x-powered-by");
+app.use(compression()); // ~725 KB of JS/CSS → ~200 KB on a first visit; the service worker serves repeats
 app.use((req, res, next) => {
     res.setHeader("X-Content-Type-Options", "nosniff");
     res.setHeader("Referrer-Policy", "no-referrer");
     res.setHeader("X-Frame-Options", "DENY");
+    res.setHeader("Cross-Origin-Opener-Policy", "same-origin");
+    res.setHeader("Permissions-Policy", "camera=(), microphone=(), geolocation=(), payment=()");
+    // Inline styles: Radix/sonner inject them. No inline scripts, no third-party anything.
+    res.setHeader("Content-Security-Policy", [
+        "default-src 'self'",
+        "script-src 'self'",
+        "style-src 'self' 'unsafe-inline'",
+        "img-src 'self' data: blob:",
+        "media-src 'self' blob:",
+        "font-src 'self'",
+        "connect-src 'self'",
+        "worker-src 'self'",
+        "manifest-src 'self'",
+        "object-src 'none'",
+        "base-uri 'none'",
+        "form-action 'self'",
+        "frame-ancestors 'none'",
+    ].join("; "));
+    if (req.headers["x-forwarded-proto"] === "https") {
+        res.setHeader("Strict-Transport-Security", "max-age=63072000; includeSubDomains");
+    }
     next();
 });
 
@@ -42,7 +52,7 @@ app.use(express.static(distPath, {
         if (rel.startsWith("assets/")) {
             // Content-hashed filenames: safe to cache forever.
             res.setHeader("Cache-Control", "public, max-age=31536000, immutable");
-        } else if (/^(sw\.js|registerSW\.js|workbox-.*\.js|manifest\.webmanifest|index\.html)$/.test(rel)) {
+        } else if (/^(sw\.js|registerSW\.js|share-target\.js|workbox-.*\.js|manifest\.webmanifest|index\.html)$/.test(rel)) {
             // Must revalidate, or installed PWAs never see updates.
             res.setHeader("Cache-Control", "no-cache");
         }
@@ -56,33 +66,24 @@ app.get("/health", (req, res) => {
     res.status(200).json({ status: "ok" });
 });
 
-app.get("/api/qr", async (req, res) => {
-    res.setHeader("Access-Control-Allow-Origin", "*");
-
-    const room = req.query.room;
-
-    if (!/^[A-Za-z0-9-]{4,50}$/.test(room || "")) {
-        return res.status(400).json({
-            error: "Invalid room ID"
-        });
+// Room-code guessing guard, per client IP across all sockets (a single socket was already capped).
+// Render sits behind Cloudflare, which overwrites cf-connecting-ip, so it can't be spoofed by the client.
+const JOIN_WINDOW_MS = 10 * 60 * 1000;
+const MAX_JOINS_PER_WINDOW = 30;
+const joinsByIp = new Map();
+function allowJoin(ip) {
+    const now = Date.now();
+    const entry = joinsByIp.get(ip);
+    if (!entry || now - entry.start > JOIN_WINDOW_MS) {
+        joinsByIp.set(ip, { start: now, count: 1 });
+        return true;
     }
-
-    try {
-        const baseUrl = getBaseUrl(req);
-        const joinUrl = `${baseUrl}/receive?room=${encodeURIComponent(room)}`;
-
-        const qr = await QRCode.toDataURL(joinUrl);
-
-        res.json({
-            qr,
-            joinUrl
-        });
-    } catch (error) {
-        res.status(500).json({
-            error: "QR generation failed"
-        });
-    }
-});
+    return ++entry.count <= MAX_JOINS_PER_WINDOW;
+}
+setInterval(() => {
+    const now = Date.now();
+    for (const [ip, e] of joinsByIp) if (now - e.start > JOIN_WINDOW_MS) joinsByIp.delete(ip);
+}, JOIN_WINDOW_MS).unref();
 
 const heartbeatInterval = setInterval(() => {
     wss.clients.forEach(socket => {
@@ -98,7 +99,8 @@ wss.on("close", () => {
     clearInterval(heartbeatInterval);
 });
 
-wss.on("connection", socket => {
+wss.on("connection", (socket, req) => {
+    const ip = String(req.headers["cf-connecting-ip"] || req.socket.remoteAddress || "");
     socket.isAlive = true;
     socket.on("pong", () => {
         socket.isAlive = true;
@@ -124,8 +126,14 @@ wss.on("connection", socket => {
             if (roomId) return;
             // Slow down room-code guessing: a socket gets a few join attempts, then is dropped.
             if (++joinAttempts > 5) return socket.terminate();
+            if (!allowJoin(ip)) {
+                socket.send(JSON.stringify({ type: "error", message: "Too many attempts. Wait a few minutes and try again." }));
+                return socket.close();
+            }
 
-            if (!/^[A-Za-z0-9-]{4,50}$/.test(data.room || "")) {
+            // Clients send a hash of the room code; the server never learns the code itself.
+            if (!/^[a-f0-9]{32}$/.test(data.room || "")) {
+                socket.send(JSON.stringify({ type: "error", message: "MeshLink was updated. Reload the page and try again." }));
                 return;
             }
 

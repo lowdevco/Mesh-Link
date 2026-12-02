@@ -2,6 +2,8 @@ import React, { useEffect, useRef, useState } from "react";
 import { toast } from "sonner";
 import {
   CircleCheck,
+  Download,
+  Folder,
   CloudUpload,
   Copy,
   FolderPlus,
@@ -26,19 +28,39 @@ import DeviceLink from "@/components/DeviceLink";
 import TransferProgress from "@/components/TransferProgress";
 import FileIcon from "@/components/FileIcon";
 import RoomCode from "@/components/RoomCode";
+import LargeFileDialog from "@/components/LargeFileDialog";
 import { getDeviceInfo, formatBytes, makeRoomCode } from "@/utils/deviceInfo";
-import { MeshLinkConnection, getBackendUrls } from "@/utils/webrtc";
+import QRCode from "qrcode";
+import { MeshLinkConnection, makeLinkSecret } from "@/utils/webrtc";
+import { useWakeLock } from "@/hooks/useWakeLock";
 import { requestNotificationPermission } from "@/utils/notifications";
 import { cn } from "@/lib/utils";
 import { SameNetworkNote } from "@/components/NetworkTips";
 
 // phase: "idle" → "creating" → "waiting" ⇄ "connected"; any → "error"
+// Expand a dropped file/folder entry into Files, keeping the folder path (sent as relativePath).
+async function filesFromEntry(entry) {
+  if (entry.isFile) {
+    const file = await new Promise((res, rej) => entry.file(res, rej));
+    const path = entry.fullPath.replace(/^\//, "");
+    if (path.includes("/")) Object.defineProperty(file, "webkitRelativePath", { value: path });
+    return [file];
+  }
+  const reader = entry.createReader();
+  const out = [];
+  // readEntries returns results in batches (~100); keep reading until it returns none.
+  for (let batch; (batch = await new Promise((res, rej) => reader.readEntries(res, rej))).length; )
+    for (const child of batch) out.push(...(await filesFromEntry(child)));
+  return out;
+}
+
 export default function SendPage() {
   const [localDevice] = useState(() => getDeviceInfo());
   const [phase, setPhase] = useState("idle");
   const [error, setError] = useState("");
   const [status, setStatus] = useState({ text: "No room", type: "idle" });
   const [room, setRoom] = useState("");
+  const [secret, setSecret] = useState("");
   const [qr, setQr] = useState({ state: "idle", src: "" }); // idle | loading | ready | error
 
   const [queue, setQueue] = useState([]);
@@ -46,6 +68,13 @@ export default function SendPage() {
   const [progress, setProgress] = useState(null);
   const [sentLog, setSentLog] = useState([]);
   const [dragOver, setDragOver] = useState(false);
+  // Files the receiving device sends back.
+  const [received, setReceived] = useState([]);
+  const [incoming, setIncoming] = useState(null);
+  const [largeFile, setLargeFile] = useState(null);
+  const receivedRef = useRef(received);
+  receivedRef.current = received;
+  useEffect(() => () => receivedRef.current.forEach((f) => f.url && URL.revokeObjectURL(f.url)), []);
 
   const connRef = useRef(null);
   const phaseRef = useRef(phase);
@@ -54,13 +83,16 @@ export default function SendPage() {
   const folderInputRef = useRef(null);
 
   useEffect(() => () => connRef.current?.close(), []);
+  useWakeLock(phase === "connected");
 
   const createRoom = async () => {
     connRef.current?.close();
     requestNotificationPermission();
 
     const code = makeRoomCode();
+    const linkSecret = makeLinkSecret();
     setRoom(code);
+    setSecret(linkSecret);
     setPhase("creating");
     setError("");
     setQueue([]);
@@ -68,15 +100,15 @@ export default function SendPage() {
     setProgress(null);
     setQr({ state: "loading", src: "" });
 
-    const { backendUrl } = getBackendUrls();
-    fetch(`${backendUrl}/api/qr?room=${encodeURIComponent(code)}`)
-      .then((r) => (r.ok ? r.json() : Promise.reject()))
-      .then((d) => setQr({ state: "ready", src: d.qr }))
+    // Drawn on-device: the link secret in the #fragment must never reach a server.
+    QRCode.toDataURL(`${window.location.origin}/receive?room=${encodeURIComponent(code)}#k=${linkSecret}`, { margin: 1 })
+      .then((src) => setQr({ state: "ready", src }))
       .catch(() => setQr({ state: "error", src: "" }));
 
     const connection = new MeshLinkConnection({
       role: "send",
       room: code,
+      secret: linkSecret,
       onStatusChange: (text, type) => {
         setStatus({ text, type });
         if (type === "bad") {
@@ -90,10 +122,24 @@ export default function SendPage() {
       },
       onPeerDisconnected: () => {
         if (phaseRef.current === "connected") toast.warning("Receiver disconnected");
+        setIncoming(null);
+        setLargeFile(null);
         setPhase((p) => (p === "error" ? p : "waiting"));
       },
       onSendProgress: setProgress,
-      onTransferCancelled: () => setSending(false),
+      onTransferCancelled: () => {
+        setSending(false);
+        setIncoming(null);
+        setLargeFile(null);
+      },
+      onReceiveProgress: (p) => setIncoming(p.percent >= 100 ? null : p),
+      onLargeFileDetected: setLargeFile,
+      onFileReceived: (item) => {
+        setReceived((r) => [item, ...r]);
+        setIncoming(null);
+        setLargeFile(null);
+        toast.success("File received", { description: item.name });
+      },
     });
     connRef.current = connection;
 
@@ -124,11 +170,73 @@ export default function SendPage() {
       toast.error("Couldn't copy — select and copy it manually.");
     }
   };
-  const joinUrl = room ? `${window.location.origin}/receive?room=${encodeURIComponent(room)}` : "";
+  const joinUrl = room ? `${window.location.origin}/receive?room=${encodeURIComponent(room)}#k=${secret}` : "";
 
+  // Files inside a folder are grouped into one queue item, sent as <folder>.zip so the structure survives
+  // (browsers save each received file on its own and would flatten it).
   const addFiles = (files) => {
-    const arr = Array.from(files || []).filter((f) => f.size > 0 || f.type); // dropped folders show up as empty entries
-    if (arr.length) setQueue((q) => [...q, ...arr]);
+    const loose = [];
+    const folders = new Map();
+    for (const f of Array.from(files || [])) {
+      const path = f.webkitRelativePath || "";
+      if (!path.includes("/")) loose.push(f);
+      else {
+        const top = path.split("/")[0];
+        if (!folders.has(top)) folders.set(top, []);
+        folders.get(top).push(f);
+      }
+    }
+    const grouped = [...folders].map(([name, list]) => ({
+      folder: true,
+      name,
+      files: list,
+      size: list.reduce((a, f) => a + f.size, 0),
+    }));
+    if (loose.length || grouped.length) setQueue((q) => [...q, ...loose, ...grouped]);
+  };
+
+  // shortcut: folders are zipped in memory before sending, so very large folders (GBs) can exhaust RAM; stream the zip if that matters.
+  const toSendable = async (item) => {
+    if (!item.folder) return item;
+    const zipName = `${item.name}.zip`;
+    setProgress({ zipping: true, currentFile: zipName, percent: 0, speedText: `Packing ${item.files.length} files…`, etaText: "" });
+    const { default: JSZip } = await import("jszip");
+    const zip = new JSZip();
+    for (const f of item.files) zip.file(f.webkitRelativePath, f);
+    let last = -1;
+    // STORE (no compression): fast, and most big files are already compressed.
+    const blob = await zip.generateAsync({ type: "blob" }, ({ percent, currentFile }) => {
+      const pct = Math.floor(percent);
+      if (pct === last) return; // onUpdate fires per chunk; re-render only when the number changes
+      last = pct;
+      setProgress({ zipping: true, currentFile: zipName, percent: pct, speedText: currentFile ? `Packing ${currentFile}` : "Finishing…", etaText: "" });
+    });
+    return new File([blob], `${item.name}.zip`, { type: "application/zip" });
+  };
+
+  useEffect(() => {
+    if (!new URLSearchParams(window.location.search).has("shared") || !("caches" in window)) return;
+    window.history.replaceState(null, "", "/send");
+    (async () => {
+      const cache = await caches.open("meshlink-share");
+      const files = [];
+      for (const req of await cache.keys()) {
+        const res = await cache.match(req);
+        const blob = await res.blob();
+        files.push(new File([blob], decodeURIComponent(res.headers.get("x-name") || "file"), { type: blob.type }));
+      }
+      await caches.delete("meshlink-share"); // don't leave shared files lying around on the device
+      if (!files.length) return;
+      createRoom();
+      addFiles(files);
+    })().catch(() => toast.error("Couldn't read the shared files."));
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  const cancelIncoming = () => {
+    connRef.current?.cancelTransfer();
+    setIncoming(null);
+    setLargeFile(null);
   };
 
   const totalBytes = queue.reduce((acc, f) => acc + f.size, 0);
@@ -139,11 +247,18 @@ export default function SendPage() {
     setSending(true);
     setProgress({ currentFile: batch[0].name, percent: 0, currentBytes: 0, totalBytes, speedText: "", etaText: "" });
     try {
-      await connRef.current.sendFiles(batch);
-      setSentLog((log) => [...batch.map((f) => ({ name: f.webkitRelativePath || f.name, size: f.size })), ...log]);
+      const sendable = [];
+      for (const item of batch) sendable.push(await toSendable(item)); // one at a time to limit memory
+      // Leave the zipping state; large files then wait for the receiver to accept before bytes flow.
+      setProgress({ currentFile: sendable[0].name, percent: 0, speedText: "Waiting for the receiver…", etaText: "" });
+      await connRef.current.sendFiles(sendable);
+      setSentLog((log) => [
+        ...batch.map((f) => ({ name: f.folder ? `${f.name}/` : f.webkitRelativePath || f.name, size: f.size })),
+        ...log,
+      ]);
       setQueue([]);
       setStatus({ text: "All files sent", type: "good" });
-      toast.success(`Sent ${batch.length} ${batch.length === 1 ? "file" : "files"}`, {
+      toast.success(`Sent ${batch.length} ${batch.length === 1 ? "item" : "items"}`, {
         description: formatBytes(batch.reduce((a, f) => a + f.size, 0)),
       });
     } catch (err) {
@@ -304,7 +419,14 @@ export default function SendPage() {
                   onDrop={(e) => {
                     e.preventDefault();
                     setDragOver(false);
-                    if (!sending) addFiles(e.dataTransfer.files);
+                    if (sending) return;
+                    // Entries must be read synchronously inside the drop event; folders are expanded after.
+                    const entries = [...e.dataTransfer.items].filter((it) => it.kind === "file").map((it) => it.webkitGetAsEntry?.());
+                    if (entries.length && entries.every(Boolean))
+                      Promise.all(entries.map(filesFromEntry))
+                        .then((lists) => addFiles(lists.flat()))
+                        .catch(() => toast.error("Couldn't read that folder"));
+                    else addFiles(e.dataTransfer.files);
                   }}
                   className={cn(
                     "flex w-full flex-col items-center gap-2 rounded-xl border border-dashed border-border px-6 py-10 text-center transition-colors outline-none",
@@ -315,7 +437,7 @@ export default function SendPage() {
                   <span className="grid size-11 place-items-center rounded-full bg-brand/10 text-brand">
                     <CloudUpload className="size-5" />
                   </span>
-                  <span className="text-sm font-medium">{dragOver ? "Drop to add" : "Drop files here or click to browse"}</span>
+                  <span className="text-sm font-medium">{dragOver ? "Drop to add" : "Drop files or folders here, or click to browse"}</span>
                   <span className="text-xs text-muted-foreground">Any type, any size</span>
                 </button>
                 <input ref={fileInputRef} type="file" multiple hidden onChange={(e) => (addFiles(e.target.files), (e.target.value = ""))} />
@@ -332,8 +454,9 @@ export default function SendPage() {
                   <p className="text-sm font-medium">
                     Queue <span className="text-muted-foreground">({queue.length})</span>
                   </p>
+                  {/* Browsers can't pick files and folders in one dialog, so folders get their own picker. */}
                   <Button variant="ghost" size="sm" disabled={sending} onClick={() => folderInputRef.current?.click()}>
-                    <FolderPlus /> Add folder
+                    <FolderPlus /> Or choose a folder
                   </Button>
                 </div>
 
@@ -345,15 +468,23 @@ export default function SendPage() {
                   <div className="max-h-72 rounded-xl border border-border overflow-y-auto">
                     <ul className="divide-y divide-border">
                       {queue.map((f, i) => {
-                        const label = f.webkitRelativePath || f.name;
+                        const label = f.folder ? `${f.name}/` : f.webkitRelativePath || f.name;
                         return (
                           <li key={`${label}-${f.size}-${i}`} className="flex items-center gap-3 px-3 py-2.5">
-                            <FileIcon name={f.name} />
+                            {f.folder ? (
+                              <span className="grid size-9 shrink-0 place-items-center rounded-lg bg-violet-400/10 text-violet-400">
+                                <Folder className="size-4" />
+                              </span>
+                            ) : (
+                              <FileIcon name={f.name} />
+                            )}
                             <div className="min-w-0 flex-1">
                               <p className="truncate text-sm" title={label}>
                                 {label}
                               </p>
-                              <p className="text-xs text-muted-foreground">{formatBytes(f.size)}</p>
+                              <p className="text-xs text-muted-foreground">
+                                {f.folder ? `${f.files.length} files · ${formatBytes(f.size)} · sent as ${f.name}.zip` : formatBytes(f.size)}
+                              </p>
                             </div>
                             <Button
                               variant="ghost"
@@ -371,16 +502,31 @@ export default function SendPage() {
                   </div>
                 )}
 
+                {incoming && (
+                  <TransferProgress
+                    title="Receiving"
+                    fileName={incoming.fileName}
+                    percent={incoming.percent}
+                    currentBytes={incoming.currentBytes}
+                    totalBytes={incoming.totalBytes}
+                    speedText={incoming.speedText}
+                    etaText={incoming.etaText}
+                    disk={incoming.mode === "disk"}
+                    onCancel={cancelIncoming}
+                  />
+                )}
+
                 {sending && progress && (
                   <TransferProgress
-                    title="Sending"
+                    title={progress.zipping ? "Packing folder before sending" : "Sending"}
+                    zipping={progress.zipping}
                     fileName={progress.currentFile}
                     percent={progress.percent}
                     currentBytes={progress.currentBytes}
                     totalBytes={progress.totalBytes}
                     speedText={progress.speedText}
                     etaText={progress.etaText}
-                    onCancel={() => connRef.current?.cancelTransfer()}
+                    onCancel={progress.zipping ? undefined : () => connRef.current?.cancelTransfer()}
                   />
                 )}
               </>
@@ -390,14 +536,51 @@ export default function SendPage() {
           {connected && (
             <CardFooter className="justify-between gap-3">
               <span className="text-sm text-muted-foreground">{queue.length ? formatBytes(totalBytes) : "—"}</span>
-              <Button onClick={sendAll} disabled={sending || queue.length === 0}>
+              <Button onClick={sendAll} disabled={sending || !!incoming || queue.length === 0}>
                 {sending ? <Spinner /> : <Send />}
-                {sending ? "Sending…" : `Send ${queue.length || ""}`.trim()}
+                {sending ? (progress?.zipping ? "Zipping…" : "Sending…") : `Send ${queue.length || ""}`.trim()}
               </Button>
             </CardFooter>
           )}
         </Card>
       </div>
+
+      {received.length > 0 && (
+        <Card>
+          <CardHeader>
+            <CardTitle>Received from the other device</CardTitle>
+          </CardHeader>
+          <CardContent>
+            <ul className="divide-y divide-border rounded-xl border border-border">
+              {received.map((f) => (
+                <li key={f.id} className="flex items-center gap-3 px-3 py-2.5">
+                  <FileIcon name={f.name} />
+                  <span className="min-w-0 flex-1 truncate text-sm" title={f.relativePath}>
+                    {f.relativePath}
+                  </span>
+                  <span className="text-xs text-muted-foreground">{formatBytes(f.size)}</span>
+                  {f.savedToDisk ? (
+                    <CircleCheck className="size-4 text-success" aria-label="Saved to disk" />
+                  ) : (
+                    <Button asChild variant="outline" size="sm">
+                      <a href={f.url} download={f.name}>
+                        <Download /> Save
+                      </a>
+                    </Button>
+                  )}
+                </li>
+              ))}
+            </ul>
+          </CardContent>
+        </Card>
+      )}
+
+      <LargeFileDialog
+        file={largeFile}
+        onDisk={() => (setLargeFile(null), connRef.current?.acceptDirectDisk(largeFile?.id))}
+        onRam={() => (setLargeFile(null), connRef.current?.acceptRamMode(largeFile?.id))}
+        onCancel={cancelIncoming}
+      />
 
       {sentLog.length > 0 && (
         <Card>

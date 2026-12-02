@@ -19,7 +19,6 @@ export default defineConfig({
     tailwindcss(),
     VitePWA({
       registerType: "prompt", // the app shows an "Update available" toast instead of reloading mid-transfer
-      includeAssets: ["favicon.ico", "favicon.svg", "apple-touch-icon-180x180.png"],
       manifest: {
         id: "/",
         name: "MeshLink — Private file transfer",
@@ -38,6 +37,17 @@ export default defineConfig({
           { src: "pwa-512x512.png", sizes: "512x512", type: "image/png" },
           { src: "maskable-icon-512x512.png", sizes: "512x512", type: "image/png", purpose: "maskable" },
         ],
+        screenshots: [
+          { src: "screenshot-wide.png", sizes: "1280x720", type: "image/png", form_factor: "wide", label: "Send files from your computer" },
+          { src: "screenshot-narrow.png", sizes: "780x1688", type: "image/png", form_factor: "narrow", label: "Receive files on your phone" },
+        ],
+        // Lets people pick MeshLink from the phone's share sheet; handled by public/share-target.js.
+        share_target: {
+          action: "/share-target",
+          method: "POST",
+          enctype: "multipart/form-data",
+          params: { files: [{ name: "files", accept: ["*/*"] }] },
+        },
         shortcuts: [
           { name: "Send files", short_name: "Send", url: "/send", icons: [{ src: "pwa-192x192.png", sizes: "192x192" }] },
           { name: "Receive files", short_name: "Receive", url: "/receive", icons: [{ src: "pwa-192x192.png", sizes: "192x192" }] },
@@ -45,7 +55,8 @@ export default defineConfig({
       },
       workbox: {
         globPatterns: ["**/*.{js,css,html,svg,png,ico,woff2}"],
-        globIgnores: ["og-image.png"], // only crawlers need it
+        globIgnores: ["og-image.png", "screenshot-*.png"], // only crawlers / the install dialog need these
+        importScripts: ["share-target.js"],
         navigateFallback: "/index.html",
         navigateFallbackDenylist: [/^\/api\//, /^\/ws/, /^\/health/],
         cleanupOutdatedCaches: true,

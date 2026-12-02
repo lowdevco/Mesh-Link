@@ -8,11 +8,10 @@ import {
   CircleCheck,
   Download,
   Eye,
-  HardDrive,
   Inbox,
   LogOut,
-  MemoryStick,
   RotateCw,
+  Send,
   ScanLine,
   TriangleAlert,
 } from "lucide-react";
@@ -23,14 +22,8 @@ import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Empty, EmptyDescription, EmptyHeader, EmptyMedia, EmptyTitle } from "@/components/ui/empty";
 import { InputOTP, InputOTPGroup, InputOTPSlot } from "@/components/ui/input-otp";
 import { Spinner } from "@/components/ui/spinner";
-import {
-  Dialog,
-  DialogContent,
-  DialogDescription,
-  DialogFooter,
-  DialogHeader,
-  DialogTitle,
-} from "@/components/ui/dialog";
+import { Dialog, DialogContent, DialogHeader, DialogTitle } from "@/components/ui/dialog";
+import LargeFileDialog from "@/components/LargeFileDialog";
 import ConnectionStatus from "@/components/ConnectionStatus";
 import DeviceLink from "@/components/DeviceLink";
 import TransferProgress from "@/components/TransferProgress";
@@ -39,6 +32,7 @@ import RoomCode from "@/components/RoomCode";
 import { SameNetworkNote } from "@/components/NetworkTips";
 import { getDeviceInfo, formatBytes } from "@/utils/deviceInfo";
 import { MeshLinkConnection } from "@/utils/webrtc";
+import { useWakeLock } from "@/hooks/useWakeLock";
 import { requestNotificationPermission } from "@/utils/notifications";
 
 const CODE_LENGTH = 6;
@@ -53,12 +47,16 @@ export default function ReceivePage() {
   const [status, setStatus] = useState({ text: "Not connected", type: "idle" });
   const [code, setCode] = useState("");
   const [room, setRoom] = useState("");
+  // Link secret from the QR / join link's #fragment (browsers never send it to the server).
+  const [linkSecret] = useState(() => new URLSearchParams(window.location.hash.slice(1)).get("k") || "");
 
   const [files, setFiles] = useState([]);
   const [progress, setProgress] = useState(null);
   const [largeFile, setLargeFile] = useState(null);
   const [preview, setPreview] = useState(null);
   const [zipping, setZipping] = useState(false);
+  const [sendProgress, setSendProgress] = useState(null); // sending files back to the other device
+  const sendInputRef = useRef(null);
 
   const connRef = useRef(null);
   const phaseRef = useRef(phase);
@@ -69,7 +67,9 @@ export default function ReceivePage() {
   filesRef.current = files;
   useEffect(() => () => filesRef.current.forEach((f) => f.url && URL.revokeObjectURL(f.url)), []);
 
-  const connect = async (raw) => {
+  useWakeLock(phase === "connected");
+
+  const connect = async (raw, secret = "") => {
     const clean = (raw || "").trim().toUpperCase();
     if (!ROOM_RE.test(clean)) {
       setError("That code doesn't look right. It's 6 letters and numbers.");
@@ -89,6 +89,7 @@ export default function ReceivePage() {
     const connection = new MeshLinkConnection({
       role: "receive",
       room: clean,
+      secret,
       onStatusChange: (text, type) => {
         setStatus({ text, type });
         if (type === "bad") {
@@ -114,6 +115,7 @@ export default function ReceivePage() {
         toast.success("File received", { description: item.name });
       },
       onLargeFileDetected: setLargeFile,
+      onSendProgress: setSendProgress,
       onTransferCancelled: (by) => {
         setProgress(null);
         setLargeFile(null);
@@ -147,7 +149,9 @@ export default function ReceivePage() {
     const q = (searchParams.get("room") || "").toUpperCase();
     if (ROOM_RE.test(q)) {
       setCode(q.slice(0, CODE_LENGTH));
-      connect(q);
+      // Drop the secret from the address bar / history once read.
+      if (window.location.hash) window.history.replaceState(window.history.state, "", window.location.pathname + window.location.search);
+      connect(q, linkSecret);
     }
     return () => connRef.current?.close();
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -157,6 +161,21 @@ export default function ReceivePage() {
     connRef.current?.cancelTransfer();
     setProgress(null);
     setLargeFile(null);
+  };
+
+  const sendBack = async (list) => {
+    const files = Array.from(list || []);
+    if (!files.length || !connRef.current) return;
+    setSendProgress({ currentFile: files[0].name, percent: 0, speedText: "Waiting for the other device…", etaText: "" });
+    try {
+      await connRef.current.sendFiles(files);
+      toast.success(`Sent ${files.length} ${files.length === 1 ? "file" : "files"}`);
+    } catch (err) {
+      if (/cancel/i.test(err.message)) toast.info("Transfer cancelled");
+      else toast.error("Send failed", { description: err.message });
+    } finally {
+      setSendProgress(null);
+    }
   };
 
   const chooseDisk = async () => {
@@ -242,6 +261,9 @@ export default function ReceivePage() {
                 <InputOTP
                   maxLength={CODE_LENGTH}
                   pattern={REGEXP_ONLY_DIGITS_AND_CHARS}
+                  inputMode="text" // input-otp defaults to a number pad; codes have letters
+                  autoCapitalize="characters"
+                  autoCorrect="off"
                   value={code}
                   onChange={(v) => setCode(v.toUpperCase())}
                   onComplete={(v) => (phaseRef.current === "idle" || phaseRef.current === "error") && connect(v)}
@@ -315,6 +337,33 @@ export default function ReceivePage() {
               peerName="Sending device"
               state={phase === "connected" ? "connected" : phase === "waiting" || busy ? "waiting" : "idle"}
             />
+
+            {phase === "connected" && (
+              <>
+                <Button
+                  variant="outline"
+                  className="w-full"
+                  disabled={!!sendProgress || !!progress}
+                  onClick={() => sendInputRef.current?.click()}
+                >
+                  <Send /> Send files back
+                </Button>
+                <input ref={sendInputRef} type="file" multiple hidden onChange={(e) => (sendBack(e.target.files), (e.target.value = ""))} />
+              </>
+            )}
+
+            {sendProgress && (
+              <TransferProgress
+                title="Sending"
+                fileName={sendProgress.currentFile}
+                percent={sendProgress.percent}
+                currentBytes={sendProgress.currentBytes}
+                totalBytes={sendProgress.totalBytes}
+                speedText={sendProgress.speedText}
+                etaText={sendProgress.etaText}
+                onCancel={() => connRef.current?.cancelTransfer()}
+              />
+            )}
 
             {progress && (
               <TransferProgress
@@ -402,39 +451,7 @@ export default function ReceivePage() {
         </Card>
       </div>
 
-      {/* Large file: the sender waits until the receiver picks where it goes. */}
-      <Dialog open={!!largeFile}>
-        <DialogContent showCloseButton={false} onEscapeKeyDown={(e) => e.preventDefault()} onInteractOutside={(e) => e.preventDefault()}>
-          <DialogHeader>
-            <DialogTitle>Large file incoming</DialogTitle>
-            <DialogDescription>
-              <span className="font-medium text-foreground">{largeFile?.name}</span> is {formatBytes(largeFile?.size || 0)}.
-              Saving straight to disk avoids running out of memory.
-            </DialogDescription>
-          </DialogHeader>
-          <div className="grid gap-2">
-            <Button onClick={chooseDisk} className="h-auto justify-start py-3 text-left">
-              <HardDrive />
-              <span className="flex flex-col">
-                <span>Save directly to disk</span>
-                <span className="text-xs font-normal opacity-70">Recommended · choose a location now</span>
-              </span>
-            </Button>
-            <Button variant="outline" onClick={chooseRam} className="h-auto justify-start py-3 text-left">
-              <MemoryStick />
-              <span className="flex flex-col">
-                <span>Keep in memory</span>
-                <span className="text-xs font-normal text-muted-foreground">Download when finished</span>
-              </span>
-            </Button>
-          </div>
-          <DialogFooter>
-            <Button variant="ghost" onClick={cancelTransfer}>
-              Cancel transfer
-            </Button>
-          </DialogFooter>
-        </DialogContent>
-      </Dialog>
+      <LargeFileDialog file={largeFile} onDisk={chooseDisk} onRam={chooseRam} onCancel={cancelTransfer} />
 
       {/* Preview */}
       <Dialog open={!!preview} onOpenChange={(open) => !open && setPreview(null)}>

@@ -9,6 +9,8 @@ export default function PwaStatus() {
     needRefresh: [needRefresh],
     updateServiceWorker,
   } = useRegisterSW({
+    // Installed apps can stay open for days; check for a new version hourly, not only on launch.
+    onRegisteredSW: (_url, reg) => reg && setInterval(() => reg.update().catch(() => {}), 60 * 60 * 1000),
     onRegisterError: (err) => console.warn("Service worker registration failed:", err),
   });
 
